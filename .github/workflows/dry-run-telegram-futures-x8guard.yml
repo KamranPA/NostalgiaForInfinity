@@ -5,7 +5,7 @@ name: NFI X8 Guard Futures Dry-Run Telegram Signals (OKX)
 # X8-GUARD FUTURES bot — a parallel, completely separate twin of
 # dry-run-telegram-futures-x8.yml. Everything functional is identical
 # (same self-queueing restart chain, same 5h15m session length, same
-# hourly WAL-checkpoint push, same config values via
+# periodic WAL-checkpoint push, same config values via
 # config_dryrun_futures_x8guard.json). Only the strategy class differs, and
 # every piece of state is separate so the bots can never interfere:
 #
@@ -30,6 +30,17 @@ name: NFI X8 Guard Futures Dry-Run Telegram Signals (OKX)
 # SQLite runs in WAL mode; both the periodic push and the final "Save
 # SQLite state" step force a WAL checkpoint before copying, so fresh
 # trade rows can't be stranded in the "-wal" side file.
+#
+# CHANGES 2026-12-04 (after run #264 died with "The hosted runner lost
+# communication with the server" after ~3h42m):
+#   1. Resource monitor: every 5 minutes the run prints memory, swap, load
+#      and the 3 biggest processes ("[monitor HH:MM:SS] ..."), plus one
+#      "runner resources at start" block. If the runner dies again, the last
+#      [monitor] lines in the log show whether memory/CPU was the cause.
+#   2. State checkpoint push every 15 minutes (was hourly). A runner that
+#      dies without running its final "Save SQLite state" step now loses at
+#      most ~15 minutes of state (was up to ~60), and the dashboard (which
+#      reads the state branch) is fresher.
 
 on:
   workflow_dispatch: {}
@@ -172,7 +183,14 @@ jobs:
           cd user_data/..
 
           SELF_TIMEOUT_SECONDS=$((5*3600 + 15*60))
-          CHECKPOINT_INTERVAL_SECONDS=3600   # hourly
+          CHECKPOINT_INTERVAL_SECONDS=900    # every 15 minutes (was hourly)
+          MONITOR_INTERVAL_SECONDS=300       # resource log every 5 minutes
+
+          echo "=== runner resources at start ==="
+          echo "cpus: $(nproc)"
+          free -m
+          df -h / | tail -1
+          echo "================================="
 
           timeout --signal=TERM "${SELF_TIMEOUT_SECONDS}s" freqtrade trade \
             --config user_data/config.json \
@@ -194,9 +212,9 @@ jobs:
           QUEUE_PID=$!
 
           # Periodic mid-session state push: keeps state-futures-x8guard (and
-          # thus the dashboard) reasonably fresh instead of only updating
-          # once every ~5h45m. Uses its OWN throwaway git clone in /tmp so
-          # it never touches this job's main checkout/working tree.
+          # thus the dashboard) fresh instead of only updating once every
+          # ~5h45m. Uses its OWN throwaway git clone in /tmp so it never
+          # touches this job's main checkout/working tree.
           (
             SQLITE_FILE="user_data/tradesv3.dryrun_futures_x8guard.sqlite"
             while true; do
@@ -222,6 +240,19 @@ jobs:
           ) &
           CHECKPOINT_PID=$!
 
+          # Resource monitor: if the runner dies again ("lost communication with
+          # the server"), the last [monitor] lines in this log show whether
+          # memory or CPU was the cause. Output is a few lines every 5 minutes.
+          (
+            while true; do
+              sleep "$MONITOR_INTERVAL_SECONDS"
+              echo "[monitor $(date -u +%H:%M:%S)] $(free -m | awk '/^Mem:/ {printf "mem used=%sMB avail=%sMB", $3, $7} /^Swap:/ {printf " swap used=%sMB/%sMB", $3, $2}') load=$(cut -d' ' -f1-3 /proc/loadavg)"
+              ps -eo pid,rss,pcpu,etime,comm --sort=-rss | head -4
+              sudo dmesg 2>/dev/null | grep -i -E "out of memory|killed process" | tail -2 || true
+            done
+          ) &
+          MONITOR_PID=$!
+
           external_cancel_handler() {
             echo "Received external termination signal — forwarding to freqtrade (PID $FREQTRADE_PID) for graceful shutdown..."
             curl -s -X POST "https://api.telegram.org/bot${TOKEN}/sendMessage" \
@@ -242,6 +273,7 @@ jobs:
           kill $TAIL_PID 2>/dev/null || true
           kill $QUEUE_PID 2>/dev/null || true
           kill $CHECKPOINT_PID 2>/dev/null || true
+          kill $MONITOR_PID 2>/dev/null || true
 
           echo "Planned self-restart: freqtrade ran for its allotted ${SELF_TIMEOUT_SECONDS}s and stopped on its own — this is expected, not a failure."
           curl -s -X POST "https://api.telegram.org/bot${TOKEN}/sendMessage" \
