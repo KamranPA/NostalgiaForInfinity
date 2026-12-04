@@ -15,6 +15,25 @@ name: Dry-Run Watchdog (safety net, internal cron)
 # recent runs are still active (in_progress / queued / waiting /
 # requested / pending), so it never stacks duplicate runs.
 #
+# TRIGGERS (changed 2026-12-04):
+#   1. workflow_run: fires the moment either bot workflow COMPLETES (success,
+#      failure or cancelled). On a normal session end the successor is already
+#      queued, so the check finds an active run and does nothing. If a run died
+#      early (e.g. "The hosted runner lost communication with the server"),
+#      there is no successor and the bot is restarted within about a minute.
+#   2. schedule: twice per hour at off-peak minutes (17 and 47). The old
+#      "0 * * * *" (top of the hour) is the busiest moment on GitHub Actions;
+#      on 2026-12-04 about 9 consecutive hourly runs were skipped and the Guard
+#      bot stayed down for ~8 hours. GitHub says scheduled runs can be delayed
+#      or dropped under load, especially at the start of an hour.
+#   3. workflow_dispatch: manual test.
+#
+# NOTE: the workflow names in workflow_run must match the "name:" line of the
+# bot workflows EXACTLY. The Guard name is confirmed. The X8 name below
+# ("NFI X8 Futures Dry-Run Telegram Signals (OKX)") is a guess from the naming
+# pattern — if it does not match, only the X8 immediate trigger is inactive
+# (the schedule still covers it). Check the name in the Actions tab.
+#
 # X7ML RETIRED (2026-10-25): X7ML futures (dry-run-telegram-futures.yml) is
 # intentionally switched off (migration to X8), so this watchdog no longer
 # checks it. Keep that workflow DISABLED in the Actions tab; otherwise nothing
@@ -30,16 +49,23 @@ name: Dry-Run Watchdog (safety net, internal cron)
 # the secrets (TELEGRAM_TOKEN_FUTURES_X8 / TELEGRAM_TOKEN_FUTURES_X8GUARD)
 # must exist, otherwise each cycle dispatches a run that fails at its
 # "Verify required secrets" step.
+#
+# TO STOP A BOT ON PURPOSE: disable this watchdog first (Actions tab), then
+# cancel the bot run — otherwise the watchdog restarts it right away.
 
 on:
   schedule:
-    - cron: "0 * * * *"   # hourly — slow enough to stay within the free-tier quota,
-                            # fast enough as a safety net for ~5h session lengths
+    - cron: "17,47 * * * *"   # twice an hour at off-peak minutes (UTC); each check takes ~20 seconds
+  workflow_run:
+    workflows:
+      - "NFI X8 Guard Futures Dry-Run Telegram Signals (OKX)"
+      - "NFI X8 Futures Dry-Run Telegram Signals (OKX)"
+    types: [completed]
   workflow_dispatch: {}       # for manually testing the check logic on demand
 
 concurrency:
   group: nfi-dryrun-watchdog
-  cancel-in-progress: true    # safe to cancel a stale check — it's stateless
+  cancel-in-progress: false   # a check may be in the middle of restarting a bot; queue instead of cancelling
 
 permissions:
   contents: read
