@@ -39,6 +39,24 @@
 # bot's own True Total card into the box every 2 seconds, so the box stays in
 # step with the page without a second price request.
 #
+# RISK WATCH CARD (v4 of this script, 2026-12-06)
+# -----------------------------------------------
+# A card on the MAIN page, right below the True Total box, lists every OPEN
+# trade of both bots with the things the Guard's Cut rule cannot see:
+#   * distance to the liquidation price (in % of the current price),
+#   * number of filled entries, age, direction and entry tag,
+#   * flags: red = liquidation closer than RISK_LIQ_RED %, orange = closer than
+#     RISK_LIQ_ORANGE %, orange = a SHORT with RISK_SHORT_ENTRIES or more
+#     entries ("accumulating"), grey/orange = a LONG with RISK_LONG_ENTRIES or
+#     more entries ("grinding").
+# OBSERVATION ONLY: nothing here changes any bot or any trading rule.
+# The data comes straight from each bot's sqlite file (trades + orders tables,
+# opened read-only). The current price is the last OKX price fetched with ccxt
+# when the page is BUILT (hourly / manual run), not re-priced in the browser.
+# If prices cannot be fetched the card still shows entries and liquidation price
+# (distance = n/a). If anything fails the card is simply left out and the rest of
+# the page is built as before. The thresholds are the RISK_* constants below.
+#
 # It IMPORTS generate_dashboard.py and generate_dashboard_compare.py and
 # reuses their builders; neither file is edited. The existing section HTML
 # is re-ordered by capturing the diagnostic cards (monkeypatch, same
@@ -61,6 +79,7 @@
 
 import os
 import re
+import sqlite3
 import sys
 import traceback
 from datetime import datetime, timezone
@@ -77,6 +96,13 @@ DIAG = (
     "build_ml_readiness_html",
 )
 
+# ---- thresholds of the Risk watch card (observation only) ----
+RISK_LIQ_RED = 10.0        # liquidation closer than this (% of current price) -> red flag
+RISK_LIQ_ORANGE = 20.0     # liquidation closer than this -> orange flag
+RISK_SHORT_ENTRIES = 5     # a SHORT with this many filled entries or more -> "accumulating"
+RISK_LONG_ENTRIES = 3      # a LONG with this many filled entries or more -> "grinding" (the Guard cuts at 3)
+RISK_LONG_ENTRIES_ORANGE = 6   # ... and orange from this many entries
+
 EXTRA_CSS = """
   .group-title { font-family:'Space Grotesk',sans-serif; font-size:1.6rem; font-weight:700;
                  margin:48px 0 0; padding-bottom:8px; border-bottom:1px solid var(--border); }
@@ -86,6 +112,13 @@ EXTRA_CSS = """
   details.fold[open] > summary { border-bottom:1px solid var(--border); }
   details.fold > .inner { padding:16px; }
   .skip-note { color:var(--muted); font-size:0.85rem; }
+  .risk-wrap { overflow-x:auto; }
+  .risk-table { width:100%; border-collapse:collapse; font-size:0.85rem; }
+  .risk-table th, .risk-table td { padding:6px 10px; text-align:left; border-bottom:1px solid var(--border); white-space:nowrap; }
+  .risk-table th { color:var(--muted); font-weight:500; }
+  .risk-red { color:#ff6b6b; font-weight:600; }
+  .risk-orange { color:#f0a030; font-weight:600; }
+  .risk-ok { color:var(--muted); }
 """
 
 # Plain string (NOT an f-string) so the JS braces need no escaping.
@@ -231,6 +264,201 @@ def build_true_total_box(items, scope_txt):
 </div>"""
 
 
+# ---------------------------------------------------------------------------
+# RISK WATCH CARD (observation only)
+# ---------------------------------------------------------------------------
+def _parse_utc(value):
+    """sqlite date text -> aware UTC datetime (None if it cannot be read)."""
+    if value is None:
+        return None
+    text = str(value)
+    d = None
+    try:
+        d = datetime.fromisoformat(text)
+    except ValueError:
+        try:
+            d = datetime.strptime(text[:19], "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            return None
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=timezone.utc)
+    return d.astimezone(timezone.utc)
+
+
+def read_open_trades_risk(db_path):
+    """Open trades of one bot read straight from its sqlite file (read-only).
+    Returns a list of dicts: pair, is_short, tag, entries, open_dt, liq, leverage."""
+    rows = []
+    if not db_path or not os.path.exists(db_path) or os.path.getsize(db_path) == 0:
+        return rows
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        con.row_factory = sqlite3.Row
+        cols = {r["name"] for r in con.execute("PRAGMA table_info(trades)")}
+        if not {"id", "pair", "is_open", "is_short", "open_date"} <= cols:
+            return rows
+        optional = [c for c in ("enter_tag", "leverage", "liquidation_price") if c in cols]
+        select = ", ".join(["id", "pair", "is_short", "open_date"] + optional)
+        for r in con.execute(f"SELECT {select} FROM trades WHERE is_open = 1"):
+            is_short = bool(r["is_short"])
+            entry_side = "sell" if is_short else "buy"
+            try:
+                entries = con.execute(
+                    "SELECT COUNT(*) FROM orders WHERE ft_trade_id = ? AND ft_order_side = ? "
+                    "AND COALESCE(filled, 0) > 0", (r["id"], entry_side)).fetchone()[0]
+            except sqlite3.Error:
+                entries = 0
+            tag = r["enter_tag"] if "enter_tag" in optional else None
+            tag = str(tag).split()[0] if tag and str(tag).split() else "?"
+            liq = r["liquidation_price"] if "liquidation_price" in optional else None
+            try:
+                liq = float(liq) if liq else None
+            except (TypeError, ValueError):
+                liq = None
+            lev = r["leverage"] if "leverage" in optional else None
+            rows.append({
+                "pair": r["pair"], "is_short": is_short, "tag": tag, "entries": int(entries),
+                "open_dt": _parse_utc(r["open_date"]), "liq": liq, "leverage": lev,
+            })
+    finally:
+        con.close()
+    return rows
+
+
+def fetch_last_prices(symbols):
+    """Last OKX swap price per symbol via ccxt, fetched when the page is built.
+    Returns {} (never raises) when the prices cannot be fetched."""
+    prices = {}
+    symbols = sorted(s for s in symbols if s)
+    if not symbols:
+        return prices
+    try:
+        import ccxt
+        ex = ccxt.okx({"enableRateLimit": True, "timeout": 15000, "options": {"defaultType": "swap"}})
+        for s in symbols:
+            try:
+                t = ex.fetch_ticker(s)
+                p = t.get("last") or t.get("close")
+                if p:
+                    prices[s] = float(p)
+            except Exception as e:
+                print(f"Risk card: could not fetch price of {s}: {e!r}")
+    except Exception:
+        traceback.print_exc()
+    return prices
+
+
+def _fmt_price(v):
+    return "n/a" if v is None else f"{v:.6g}"
+
+
+def _fmt_age(open_dt, now):
+    if open_dt is None:
+        return "n/a"
+    hours = (now - open_dt).total_seconds() / 3600.0
+    return f"{hours:.1f}h" if hours < 48 else f"{hours / 24.0:.1f}d"
+
+
+def build_risk_card(bots, now):
+    """bots: list of (label, sqlite_path). Returns the HTML of the 'Risk watch' card,
+    or '' when no sqlite could be read."""
+    rows, readable = [], 0
+    for label, path in bots:
+        try:
+            trades = read_open_trades_risk(path)
+            readable += 1
+        except Exception:
+            traceback.print_exc()
+            continue
+        for t in trades:
+            t["bot"] = label
+            rows.append(t)
+    if not readable:
+        return ""
+
+    prices = fetch_last_prices({t["pair"] for t in rows})
+    for t in rows:
+        price = prices.get(t["pair"])
+        liq = t["liq"]
+        t["price"] = price
+        t["dist"] = None
+        if price and liq:
+            t["dist"] = ((liq - price) if t["is_short"] else (price - liq)) / price * 100.0
+        flags, sev = [], 0
+        if t["dist"] is not None:
+            if t["dist"] < RISK_LIQ_RED:
+                flags.append(("risk-red", f"liquidation within {RISK_LIQ_RED:g}%"))
+                sev = 3
+            elif t["dist"] < RISK_LIQ_ORANGE:
+                flags.append(("risk-orange", f"liquidation within {RISK_LIQ_ORANGE:g}%"))
+                sev = max(sev, 2)
+        if t["is_short"] and t["entries"] >= RISK_SHORT_ENTRIES:
+            flags.append(("risk-orange", f"short accumulating ({t['entries']} entries)"))
+            sev = max(sev, 2)
+        if (not t["is_short"]) and t["entries"] >= RISK_LONG_ENTRIES:
+            cls = "risk-orange" if t["entries"] >= RISK_LONG_ENTRIES_ORANGE else "risk-ok"
+            flags.append((cls, f"grinding ({t['entries']} entries)"))
+            sev = max(sev, 2 if cls == "risk-orange" else 1)
+        t["flags"], t["sev"] = flags, sev
+
+    rows.sort(key=lambda t: (-t["sev"], t["dist"] if t["dist"] is not None else 1e9))
+
+    now_txt = now.strftime("%Y-%m-%d %H:%M")
+    if not rows:
+        body = '<p class="muted" style="margin:0;">No open trades in either bot.</p>'
+        summary = ""
+    else:
+        with_dist = [t for t in rows if t["dist"] is not None]
+        if with_dist:
+            n = min(with_dist, key=lambda t: t["dist"])
+            summary = (f'Nearest liquidation: <b>{gd.esc(n["pair"].split("/")[0])}</b> '
+                       f'({gd.esc(n["bot"])}, {"short" if n["is_short"] else "long"}) at <b>{n["dist"]:.1f}%</b>. ')
+        else:
+            summary = "Prices could not be fetched, so distance to liquidation is not available. "
+        summary += f"Open trades: {len(rows)}."
+        trs = ""
+        for t in rows:
+            if t["dist"] is None:
+                dist_html = '<span class="risk-ok">n/a</span>'
+            else:
+                dcls = ("risk-red" if t["dist"] < RISK_LIQ_RED
+                        else "risk-orange" if t["dist"] < RISK_LIQ_ORANGE else "risk-ok")
+                dist_html = f'<span class="{dcls}">{t["dist"]:.1f}%</span>'
+            flag_html = " ".join(f'<span class="{c}">{gd.esc(txt)}</span>' for c, txt in t["flags"]) or '<span class="risk-ok">-</span>'
+            trs += (
+                "<tr>"
+                f"<td>{gd.esc(t['bot'])}</td>"
+                f"<td>{gd.esc(t['pair'].split('/')[0])}</td>"
+                f"<td>{'Short' if t['is_short'] else 'Long'}</td>"
+                f"<td>{gd.esc(t['tag'])}</td>"
+                f"<td>{t['entries']}</td>"
+                f"<td>{_fmt_age(t['open_dt'], now)}</td>"
+                f"<td>{_fmt_price(t['liq'])}</td>"
+                f"<td>{_fmt_price(t['price'])}</td>"
+                f"<td>{dist_html}</td>"
+                f"<td>{flag_html}</td>"
+                "</tr>"
+            )
+        body = f"""
+  <div class="risk-wrap"><table class="risk-table">
+    <thead><tr><th>Bot</th><th>Pair</th><th>Side</th><th>Tag</th><th>Entries</th><th>Age</th>
+      <th>Liq. price</th><th>Price</th><th>Dist. to liq.</th><th>Flags</th></tr></thead>
+    <tbody>{trs}</tbody>
+  </table></div>"""
+
+    return f"""
+<div class="card">
+  <h3>&#9888;&#65039; Risk watch &mdash; open trades <span class="muted" style="font-weight:400;font-size:0.75rem;">&mdash; observation only</span></h3>
+  <p class="muted" style="font-size:0.85rem;margin:0 0 10px;">{summary}</p>{body}
+  <p class="muted" style="font-size:0.8rem;margin-top:12px;margin-bottom:0;">
+    Covers what the Cut rule cannot see: fast drops (liquidation distance) and shorts, which the Cut never touches.
+    Price = last OKX price when this page was built ({now_txt} UTC), not re-priced in the browser.
+    Flags: red = liquidation closer than {RISK_LIQ_RED:g}%, orange = closer than {RISK_LIQ_ORANGE:g}%,
+    short with {RISK_SHORT_ENTRIES}+ entries, long with {RISK_LONG_ENTRIES_ORANGE}+ entries (grey from {RISK_LONG_ENTRIES}). No trading rule uses this card.
+  </p>
+</div>"""
+
+
 def main(spot_x7, fut_x7, spot_x8, fut_x8, fut_guard, history_db, output_path, details_path=None):
     # spot_x7, fut_x7 and spot_x8 are intentionally unused
     # (spot bots are off; X7ML was retired on 2026-10-25).
@@ -306,6 +534,14 @@ def main(spot_x7, fut_x7, spot_x8, fut_x8, fut_guard, history_db, output_path, d
     if true_total_box:
         js_main += TT_SYNC_JS
 
+    # ---- Risk watch card (observation only; never breaks the page) ----
+    risk_card = ""
+    try:
+        risk_card = build_risk_card([("X8", fut_x8), ("X8 Guard", fut_guard)], now)
+    except Exception:
+        traceback.print_exc()
+        print("Warning: could not build the Risk watch card (page still written without it).")
+
     # ---- reset note + carried-over card (main page only) ----
     reset_cards = ""
     if reset_active:
@@ -372,6 +608,7 @@ def main(spot_x7, fut_x7, spot_x8, fut_x8, fut_guard, history_db, output_path, d
 
 <h2 class="group-title" id="grp-futures">\U0001f7e0 FUTURES</h2>
 {true_total_box}
+{risk_card}
 {reset_cards}
 {tops['futures']}
 {reset_cards_after}
