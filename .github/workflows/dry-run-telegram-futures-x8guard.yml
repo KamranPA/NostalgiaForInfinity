@@ -41,6 +41,17 @@ name: NFI X8 Guard Futures Dry-Run Telegram Signals (OKX)
 #      dies without running its final "Save SQLite state" step now loses at
 #      most ~15 minutes of state (was up to ~60), and the dashboard (which
 #      reads the state branch) is fresher.
+#
+# CHANGES 2026-12-07 (GitHub disabled all workflows for hours and no Telegram
+# message came, because every alert lived inside GitHub Actions itself):
+#   3. External heartbeat (dead-man's switch). While the bot is really alive,
+#      the run pings the URL in the secret HC_PING_URL_GUARD (a healthchecks.io
+#      check) every 5 minutes. If the pings stop, healthchecks.io sends a
+#      Telegram message on its own, independent of GitHub. A ping is sent only
+#      if the freqtrade process is running AND its log was written in the last
+#      3 minutes (freqtrade logs a heartbeat every minute), so a hung bot also
+#      stops pinging. If the secret is not set, nothing is pinged and nothing
+#      else changes.
 
 on:
   workflow_dispatch: {}
@@ -179,6 +190,7 @@ jobs:
           CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO_URL: https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git
+          HC_PING_URL: ${{ secrets.HC_PING_URL_GUARD }}
         run: |
           cd user_data/..
 
@@ -253,6 +265,30 @@ jobs:
           ) &
           MONITOR_PID=$!
 
+          # External heartbeat (healthchecks.io dead-man's switch): ping every 5 minutes,
+          # but only while freqtrade is running and its log is fresh (written < 3 min ago).
+          # Skipped completely when the HC_PING_URL_GUARD secret is not set.
+          if [ -n "$HC_PING_URL" ]; then
+            (
+              sleep 120
+              while true; do
+                if kill -0 "$FREQTRADE_PID" 2>/dev/null \
+                   && [ -n "$(find user_data/logs/freqtrade.log -mmin -3 2>/dev/null)" ]; then
+                  curl -fsS -m 10 --retry 2 "$HC_PING_URL" > /dev/null \
+                    && echo "[heartbeat $(date -u +%H:%M:%S)] ping sent" \
+                    || echo "::warning::Heartbeat ping failed (healthchecks.io unreachable?)"
+                else
+                  echo "[heartbeat $(date -u +%H:%M:%S)] skipped: bot process not running or its log is stale"
+                fi
+                sleep 300
+              done
+            ) &
+            HEARTBEAT_PID=$!
+          else
+            echo "Heartbeat disabled: secret HC_PING_URL_GUARD is not set."
+            HEARTBEAT_PID=""
+          fi
+
           external_cancel_handler() {
             echo "Received external termination signal — forwarding to freqtrade (PID $FREQTRADE_PID) for graceful shutdown..."
             curl -s -X POST "https://api.telegram.org/bot${TOKEN}/sendMessage" \
@@ -274,6 +310,7 @@ jobs:
           kill $QUEUE_PID 2>/dev/null || true
           kill $CHECKPOINT_PID 2>/dev/null || true
           kill $MONITOR_PID 2>/dev/null || true
+          [ -n "$HEARTBEAT_PID" ] && kill $HEARTBEAT_PID 2>/dev/null || true
 
           echo "Planned self-restart: freqtrade ran for its allotted ${SELF_TIMEOUT_SECONDS}s and stopped on its own — this is expected, not a failure."
           curl -s -X POST "https://api.telegram.org/bot${TOKEN}/sendMessage" \
