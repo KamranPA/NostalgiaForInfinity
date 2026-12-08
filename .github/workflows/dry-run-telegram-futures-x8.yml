@@ -6,7 +6,7 @@ name: NFI X8 Futures Dry-Run Telegram Signals (OKX)
 # dry-run-telegram-futures.yml (the X7ML futures bot), built for a
 # like-for-like strategy comparison. Everything functional is identical
 # (same self-queueing restart chain, same 5h15m session length, same
-# hourly WAL-checkpoint push, same config values via
+# periodic WAL-checkpoint push, same config values via
 # config_dryrun_futures_x8.json). Only the strategy differs, and every
 # piece of state is separate so the two bots can never interfere:
 #
@@ -33,6 +33,25 @@ name: NFI X8 Futures Dry-Run Telegram Signals (OKX)
 # SQLite runs in WAL mode; both the periodic push and the final "Save
 # SQLite state" step force a WAL checkpoint before copying, so fresh
 # trade rows can't be stranded in the "-wal" side file.
+#
+# CHANGES 2026-12-08 (same changes as dry-run-telegram-futures-x8guard.yml):
+#   1. Resource monitor: every 5 minutes the run prints memory, swap, load
+#      and the 3 biggest processes ("[monitor HH:MM:SS] ..."), plus one
+#      "runner resources at start" block. If the runner dies with "The hosted
+#      runner lost communication with the server", the last [monitor] lines in
+#      the log show whether memory/CPU was the cause.
+#   2. State checkpoint push every 15 minutes (was hourly). A runner that
+#      dies without running its final "Save SQLite state" step now loses at
+#      most ~15 minutes of state (was up to ~60), and the dashboard (which
+#      reads the state branch) is fresher.
+#   3. External heartbeat (dead-man's switch). While the bot is really alive,
+#      the run pings the URL in the secret HC_PING_URL_X8 (a healthchecks.io
+#      check) every 5 minutes. If the pings stop, healthchecks.io sends an
+#      email/Telegram message on its own, independent of GitHub. A ping is
+#      sent only if the freqtrade process is running AND its log was written
+#      in the last 3 minutes (freqtrade logs a heartbeat every minute), so a
+#      hung bot also stops pinging. If the secret is not set, nothing is
+#      pinged and nothing else changes.
 
 on:
   workflow_dispatch: {}
@@ -166,11 +185,19 @@ jobs:
           CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO_URL: https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git
+          HC_PING_URL: ${{ secrets.HC_PING_URL_X8 }}
         run: |
           cd user_data/..
 
           SELF_TIMEOUT_SECONDS=$((5*3600 + 15*60))
-          CHECKPOINT_INTERVAL_SECONDS=3600   # hourly
+          CHECKPOINT_INTERVAL_SECONDS=900    # every 15 minutes (was hourly)
+          MONITOR_INTERVAL_SECONDS=300       # resource log every 5 minutes
+
+          echo "=== runner resources at start ==="
+          echo "cpus: $(nproc)"
+          free -m
+          df -h / | tail -1
+          echo "================================="
 
           timeout --signal=TERM "${SELF_TIMEOUT_SECONDS}s" freqtrade trade \
             --config user_data/config.json \
@@ -191,9 +218,9 @@ jobs:
           QUEUE_PID=$!
 
           # Periodic mid-session state push: keeps state-futures-x8 (and
-          # thus the dashboard) reasonably fresh instead of only updating
-          # once every ~5h45m. Uses its OWN throwaway git clone in /tmp so
-          # it never touches this job's main checkout/working tree.
+          # thus the dashboard) fresh instead of only updating once every
+          # ~5h45m. Uses its OWN throwaway git clone in /tmp so it never
+          # touches this job's main checkout/working tree.
           (
             SQLITE_FILE="user_data/tradesv3.dryrun_futures_x8.sqlite"
             while true; do
@@ -219,6 +246,43 @@ jobs:
           ) &
           CHECKPOINT_PID=$!
 
+          # Resource monitor: if the runner dies again ("lost communication with
+          # the server"), the last [monitor] lines in this log show whether
+          # memory or CPU was the cause. Output is a few lines every 5 minutes.
+          (
+            while true; do
+              sleep "$MONITOR_INTERVAL_SECONDS"
+              echo "[monitor $(date -u +%H:%M:%S)] $(free -m | awk '/^Mem:/ {printf "mem used=%sMB avail=%sMB", $3, $7} /^Swap:/ {printf " swap used=%sMB/%sMB", $3, $2}') load=$(cut -d' ' -f1-3 /proc/loadavg)"
+              ps -eo pid,rss,pcpu,etime,comm --sort=-rss | head -4
+              sudo dmesg 2>/dev/null | grep -i -E "out of memory|killed process" | tail -2 || true
+            done
+          ) &
+          MONITOR_PID=$!
+
+          # External heartbeat (healthchecks.io dead-man's switch): ping every 5 minutes,
+          # but only while freqtrade is running and its log is fresh (written < 3 min ago).
+          # Skipped completely when the HC_PING_URL_X8 secret is not set.
+          if [ -n "$HC_PING_URL" ]; then
+            (
+              sleep 120
+              while true; do
+                if kill -0 "$FREQTRADE_PID" 2>/dev/null \
+                   && [ -n "$(find user_data/logs/freqtrade.log -mmin -3 2>/dev/null)" ]; then
+                  curl -fsS -m 10 --retry 2 "$HC_PING_URL" > /dev/null \
+                    && echo "[heartbeat $(date -u +%H:%M:%S)] ping sent" \
+                    || echo "::warning::Heartbeat ping failed (healthchecks.io unreachable?)"
+                else
+                  echo "[heartbeat $(date -u +%H:%M:%S)] skipped: bot process not running or its log is stale"
+                fi
+                sleep 300
+              done
+            ) &
+            HEARTBEAT_PID=$!
+          else
+            echo "Heartbeat disabled: secret HC_PING_URL_X8 is not set."
+            HEARTBEAT_PID=""
+          fi
+
           external_cancel_handler() {
             echo "Received external termination signal — forwarding to freqtrade (PID $FREQTRADE_PID) for graceful shutdown..."
             curl -s -X POST "https://api.telegram.org/bot${TOKEN}/sendMessage" \
@@ -239,6 +303,8 @@ jobs:
           kill $TAIL_PID 2>/dev/null || true
           kill $QUEUE_PID 2>/dev/null || true
           kill $CHECKPOINT_PID 2>/dev/null || true
+          kill $MONITOR_PID 2>/dev/null || true
+          [ -n "$HEARTBEAT_PID" ] && kill $HEARTBEAT_PID 2>/dev/null || true
 
           echo "Planned self-restart: freqtrade ran for its allotted ${SELF_TIMEOUT_SECONDS}s and stopped on its own — this is expected, not a failure."
           curl -s -X POST "https://api.telegram.org/bot${TOKEN}/sendMessage" \
