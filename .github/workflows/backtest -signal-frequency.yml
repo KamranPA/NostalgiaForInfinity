@@ -13,6 +13,12 @@ run-name: >-
 #                     = same window on every run.
 #   * pairs_run_id -> reuse the pairlist snapshot of an earlier run (run id from
 #                     the run URL .../actions/runs/<ID>) so pairs are identical.
+#                     LOOKUP ORDER (changed 2026-12-22, because artifacts expire
+#                     after 30 days): 1) a saved copy in the repo,
+#                     pairlists/pairlist_<ID>.json (never expires), 2) the
+#                     pairlist-<ID> artifact of that run. To keep a snapshot
+#                     forever, commit the artifact's pairlist_snapshot.json as
+#                     pairlists/pairlist_<ID>.json. The snapshot is one JSON list.
 #   * direction    -> both | long_only (long_only = subclass with can_short=False).
 #
 # NFI parameter overrides (no strategy file edits):
@@ -431,9 +437,21 @@ jobs:
       - name: Pairlist snapshot (new, or reused from an earlier run)
         run: |
           if [ -n "$PAIRS_RUN_IN" ]; then
-            echo "Reusing pairlist snapshot from run $PAIRS_RUN_IN"
-            gh run download "$PAIRS_RUN_IN" --name "pairlist-$PAIRS_RUN_IN" --dir user_data/_pl
-            cp user_data/_pl/pairlist_snapshot.json user_data/pairlist_snapshot.json
+            SAVED="pairlists/pairlist_${PAIRS_RUN_IN}.json"
+            if [ -f "$SAVED" ]; then
+              # A copy saved in the repo never expires (artifacts do, after 30 days).
+              echo "Using the pairlist saved in the repo: $SAVED (copy of run $PAIRS_RUN_IN)"
+              cp "$SAVED" user_data/pairlist_snapshot.json
+              echo "PAIRS_SOURCE=saved file $SAVED" >> "$GITHUB_ENV"
+            else
+              echo "Reusing pairlist snapshot from run $PAIRS_RUN_IN (artifact)"
+              if ! gh run download "$PAIRS_RUN_IN" --name "pairlist-$PAIRS_RUN_IN" --dir user_data/_pl; then
+                echo "::error::The pairlist artifact of run $PAIRS_RUN_IN could not be downloaded (artifacts expire after 30 days) and the repo has no saved copy $SAVED. Save the list as $SAVED, or run once with an empty pairs_run_id to make a new snapshot."
+                exit 1
+              fi
+              cp user_data/_pl/pairlist_snapshot.json user_data/pairlist_snapshot.json
+              echo "PAIRS_SOURCE=artifact of run $PAIRS_RUN_IN" >> "$GITHUB_ENV"
+            fi
           else
             # test-pairlist does NOT accept --trading-mode/--margin-mode;
             # they already come from live_config.json.
@@ -441,6 +459,7 @@ jobs:
               --config user_data/live_config.json \
               --quote USDT \
               --print-json > user_data/pairlist_snapshot.json
+            echo "PAIRS_SOURCE=new snapshot" >> "$GITHUB_ENV"
           fi
           echo "Pairlist snapshot:"
           cat user_data/pairlist_snapshot.json
@@ -959,7 +978,7 @@ jobs:
             echo "| Strategy | \`$bt_strategy\` (direction: \`$DIRECTION_IN\`) |"
             echo "| Strategy ref | \`${strategy_ref:-main (HEAD $(git rev-parse --short HEAD 2>/dev/null || echo n/a))}\` |"
             echo "| Test window | ${{ steps.dates.outputs.test_start }} - ${{ steps.dates.outputs.test_end }} (${{ steps.dates.outputs.test_days }} days) |"
-            echo "| Pairlist | $( [ -n "$PAIRS_RUN_IN" ] && echo "reused from run $PAIRS_RUN_IN" || echo "new snapshot -- reuse with pairs_run_id=${{ github.run_id }}" ) |"
+            echo "| Pairlist | $( [ -n "$PAIRS_RUN_IN" ] && echo "reused from run $PAIRS_RUN_IN (${PAIRS_SOURCE:-artifact})" || echo "new snapshot -- reuse with pairs_run_id=${{ github.run_id }}; to keep it forever save the pairlist artifact as pairlists/pairlist_${{ github.run_id }}.json" ) |"
             echo "| Data cache | ${{ steps.datacache.outputs.cache-hit == 'true' && 'hit' || 'miss (downloaded)' }} |"
             echo "| Export / breakdown | \`$EXPORT_IN\` / \`$BREAKDOWN_IN\` |"
             echo "| Fee per side | \`${FEE_IN:-exchange default}\` |"
@@ -1050,7 +1069,7 @@ jobs:
           name: pairlist-${{ github.run_id }}
           path: user_data/pairlist_snapshot.json
           if-no-files-found: ignore
-          retention-days: 30
+          retention-days: 90   # tiny file; (the repo's maximum retention setting may cap this)
 
       - name: Upload backtest results and logs
         if: always()
